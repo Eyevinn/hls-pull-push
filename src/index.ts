@@ -61,7 +61,7 @@ export class HLSPullPush {
     });
   }
 
-  startFetcher({
+  async startFetcher({
     name,
     url,
     destPlugin,
@@ -75,8 +75,8 @@ export class HLSPullPush {
     destPluginName: string;
     concurrency?: number;
     windowSize?: number;
-  }): string {
-    // Create new session and add to local store
+  }): Promise<string> {
+    // Create new session
     const session = new Session({
       name,
       url,
@@ -85,6 +85,11 @@ export class HLSPullPush {
       concurrency,
       windowSize
     });
+
+    // Wait for the source multivariant manifest to be available before the
+    // recorder starts pulling. Rejects (and the session is not stored) if the
+    // manifest never becomes available within the configured timeout.
+    await session.start();
 
     // Store Hls recorder in dictionary in-memory
     this.SESSIONS[session.sessionId] = session;
