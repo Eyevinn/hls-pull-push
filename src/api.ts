@@ -48,7 +48,7 @@ export default function (fastify: FastifyInstance, opts, done) {
           return reply.code(404).send(JSON.stringify(err));
         }
 
-        const sessionId = instance.startFetcher({
+        const sessionId = await instance.startFetcher({
           name: requestBody.name,
           url: url.href,
           destPlugin: outputDest,

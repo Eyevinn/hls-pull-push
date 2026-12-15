@@ -69,11 +69,17 @@ if (process.env.NODE_ENV === 'demo') {
   const source = new URL(
     'https://demo.vc.eyevinn.technology/channels/demo/master.m3u8'
   );
-  const sessionId = pullPushService.startFetcher({
-    name: 'demo',
-    url: source.href,
-    destPlugin: outputDest,
-    destPluginName: 'mediapackage'
-  });
-  outputDest.attachSessionId(sessionId);
+  pullPushService
+    .startFetcher({
+      name: 'demo',
+      url: source.href,
+      destPlugin: outputDest,
+      destPluginName: 'mediapackage'
+    })
+    .then((sessionId) => {
+      outputDest.attachSessionId(sessionId);
+    })
+    .catch((err) => {
+      pullPushService.getLogger().error(err.message);
+    });
 }

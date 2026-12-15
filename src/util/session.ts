@@ -14,6 +14,8 @@ import {
   GenerateMediaM3U8,
   GenerateSubtitleM3U8
 } from '@eyevinn/hls-recorder/dist/util/manifest_generator.js';
+import fetch from 'node-fetch';
+import { AbortController } from 'abort-controller';
 import Debug from 'debug';
 import { IOutputPluginDest } from '../output_plugins/interface';
 const debug = Debug('hls-pull-push');
@@ -24,6 +26,12 @@ const DEFAULT_LIVE_WINDOW_SIZE =
   parseInt(process.env.DEFAULT_LIVE_WINDOW_SIZE) || 2 * 60; // 120 seconds
 const REMOVED_SEGMENT_TTL =
   parseInt(process.env.REMOVED_SEGMENT_TTL) || 1 * 60 * 1000; // 60 seconds
+// How long (ms) to keep polling the source for a valid multivariant (master)
+// manifest before giving up, and how often (ms) to poll in the meantime.
+const WAIT_FOR_MASTER_MANIFEST_TIMEOUT =
+  parseInt(process.env.WAIT_FOR_MASTER_MANIFEST_TIMEOUT) || 60 * 1000; // 60 seconds
+const WAIT_FOR_MASTER_MANIFEST_INTERVAL =
+  parseInt(process.env.WAIT_FOR_MASTER_MANIFEST_INTERVAL) || 2 * 1000; // 2 seconds
 
 type ManifestTask = {
   fileName: string;
@@ -173,6 +181,17 @@ export class Session {
         this.hlsrecorder.start();
       }
     });
+  }
+
+  /**
+   * Waits for the source multivariant (master) manifest to be available and
+   * then starts pulling/pushing. Resolves once the recorder has been started,
+   * or rejects if the manifest never becomes available within the configured
+   * timeout. When the manifest is immediately available this returns after a
+   * single successful poll, preserving the previous start-immediately behavior.
+   */
+  async start(): Promise<void> {
+    await this._waitForMultivariantManifest();
     // Start Recording the HLS stream
     this.hlsrecorder.start();
   }
@@ -208,6 +227,63 @@ export class Session {
   }
 
   /** PRIVATE FUNCTUIONS */
+
+  // Returns true if the given manifest looks like a valid HLS multivariant
+  // (master) playlist, i.e. it starts with #EXTM3U and declares variant
+  // streams via #EXT-X-STREAM-INF.
+  private _isMultivariantManifest(manifest: string): boolean {
+    if (!manifest) {
+      return false;
+    }
+    return (
+      /^#EXTM3U/.test(manifest.trim()) && /#EXT-X-STREAM-INF/.test(manifest)
+    );
+  }
+
+  // Polls the source URL until a valid multivariant (master) manifest is
+  // reachable, or throws once the overall timeout has elapsed.
+  private async _waitForMultivariantManifest(): Promise<void> {
+    const deadline = Date.now() + WAIT_FOR_MASTER_MANIFEST_TIMEOUT;
+    let lastError = 'no response yet';
+    const timer = (ms: number): Promise<void> =>
+      new Promise((res) => setTimeout(res, ms));
+
+    while (Date.now() < deadline) {
+      const controller = new AbortController();
+      const requestTimeout = setTimeout(() => {
+        controller.abort();
+      }, WAIT_FOR_MASTER_MANIFEST_INTERVAL);
+      try {
+        const response = await fetch(this.sourceURL, {
+          signal: controller.signal
+        });
+        if (response.status >= 200 && response.status < 300) {
+          const manifest = await response.text();
+          if (this._isMultivariantManifest(manifest)) {
+            debug(
+              `[${this.sessionId}]: Source multivariant manifest is available at ${this.sourceURL}`
+            );
+            return;
+          }
+          lastError =
+            'source manifest is not a valid multivariant (master) playlist';
+        } else {
+          lastError = `source responded with status ${response.status}`;
+        }
+      } catch (err) {
+        lastError = err && err.message ? err.message : String(err);
+      } finally {
+        clearTimeout(requestTimeout);
+      }
+      debug(
+        `[${this.sessionId}]: Waiting for source multivariant manifest at ${this.sourceURL} (${lastError})`
+      );
+      await timer(WAIT_FOR_MASTER_MANIFEST_INTERVAL);
+    }
+    throw new Error(
+      `Timed out after ${WAIT_FOR_MASTER_MANIFEST_TIMEOUT} ms waiting for a valid multivariant manifest at ${this.sourceURL}. Last error: ${lastError}`
+    );
+  }
 
   private async _RunEventQueue() {
     this.eventQueueHasStopped = false;
