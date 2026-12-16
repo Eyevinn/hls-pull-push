@@ -1,7 +1,16 @@
 import fastify, { FastifyInstance } from 'fastify';
 import { Session } from './util/session';
+import {
+  IFetcherStateStore,
+  InMemoryFetcherStateStore
+} from './util/fetcherStateStore';
 import { AbstractLogger, ILogger } from './logger';
 export { ILogger } from './logger';
+export {
+  FetcherDescriptor,
+  IFetcherStateStore,
+  InMemoryFetcherStateStore
+} from './util/fetcherStateStore';
 export { MediaPackageOutput } from './output_plugins/mediapackage';
 export { MediaStoreOutput } from './output_plugins/mediastore';
 export { S3BucketOutput } from './output_plugins/s3bucket';
@@ -35,11 +44,16 @@ export class HLSPullPush {
   private PLUGINS: { [name: string]: IOutputPluginType };
   private SESSIONS: { [sessionId: string]: Session };
   private logger: ILogger;
+  private fetcherStateStore: IFetcherStateStore;
 
-  constructor(logger?: ILogger) {
+  constructor(logger?: ILogger, fetcherStateStore?: IFetcherStateStore) {
     this.SESSIONS = {}; // in memory store
     this.PLUGINS = {};
     this.logger = logger || new AbstractLogger();
+    // Pluggable persistence for fetcher state. Defaults to an in-memory store
+    // so behaviour is unchanged when no store is supplied.
+    this.fetcherStateStore =
+      fetcherStateStore || new InMemoryFetcherStateStore();
 
     this.server = fastify({ ignoreTrailingSlash: true });
     this.server.register(fastifySwagger, {
@@ -158,6 +172,10 @@ export class HLSPullPush {
 
   getLogger(): ILogger {
     return this.logger;
+  }
+
+  getFetcherStateStore(): IFetcherStateStore {
+    return this.fetcherStateStore;
   }
 
   listen(port) {
