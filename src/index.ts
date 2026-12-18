@@ -197,6 +197,71 @@ export class HLSPullPush {
     return this.fetcherStateStore;
   }
 
+  /**
+   * Restore and restart every fetcher that was persisted before the service
+   * last stopped. Must be called AFTER all output plugins have been registered
+   * (e.g. just before `listen`) so each descriptor's plugin can be resolved by
+   * name. The construction mirrors the POST /fetcher handler in `api.ts`:
+   * resolve the plugin by its stored `output` name, re-create the output
+   * destination from `payload`, then restart via `startFetcher`.
+   *
+   * Per-descriptor failures (unknown plugin, destination re-creation throwing)
+   * are logged and skipped — and the stale descriptor is dropped so it is not
+   * retried on every startup — so one bad descriptor never aborts the whole
+   * restore.
+   */
+  async restoreFetchers(): Promise<void> {
+    const descriptors = await this.fetcherStateStore.list();
+    for (const descriptor of descriptors) {
+      try {
+        // Get Plugin from register if valid
+        const requestedPlugin: IOutputPluginType = this.getPluginFor(
+          descriptor.output
+        );
+        if (!requestedPlugin) {
+          this.logger.error(
+            `Cannot restore fetcher '${descriptor.name}' [${descriptor.sessionId}]: unsupported plugin type '${descriptor.output}', skipping`
+          );
+          // Drop the stale descriptor so it is not retried on every startup.
+          await this.fetcherStateStore.remove(descriptor.sessionId);
+          continue;
+        }
+
+        // Generate instance of plugin destination
+        const outputDest: IOutputPluginDest =
+          requestedPlugin.createOutputDestination(
+            descriptor.payload,
+            this.logger
+          );
+
+        const sessionId = await this.startFetcher({
+          name: descriptor.name,
+          url: descriptor.url,
+          destPlugin: outputDest,
+          destPluginName: descriptor.output,
+          payload: descriptor.payload,
+          concurrency: descriptor.concurrency,
+          windowSize: descriptor.windowSize
+        });
+        outputDest.attachSessionId(sessionId);
+
+        // The restarted fetcher persisted itself under a fresh session id, so
+        // drop the old descriptor to keep the store from accumulating orphans.
+        await this.fetcherStateStore.remove(descriptor.sessionId);
+
+        this.logger.info(
+          `Restored fetcher '${descriptor.name}' as new session [${sessionId}]`
+        );
+      } catch (err) {
+        this.logger.error(
+          `Failed to restore fetcher '${descriptor.name}' [${descriptor.sessionId}]: ${err}`
+        );
+        // Skip and drop the offending descriptor; continue with the rest.
+        await this.fetcherStateStore.remove(descriptor.sessionId);
+      }
+    }
+  }
+
   listen(port) {
     this.server.register(api, { instance: this, prefix: '/api/v1' });
     this.server.listen(port, '0.0.0.0', (err, address) => {
