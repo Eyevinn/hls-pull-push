@@ -80,6 +80,7 @@ export class HLSPullPush {
     url,
     destPlugin,
     destPluginName,
+    payload,
     concurrency,
     windowSize
   }: {
@@ -87,6 +88,7 @@ export class HLSPullPush {
     url: string;
     destPlugin: IOutputPluginDest;
     destPluginName: string;
+    payload: Record<string, unknown>;
     concurrency?: number;
     windowSize?: number;
   }): Promise<string> {
@@ -108,6 +110,18 @@ export class HLSPullPush {
     // Store Hls recorder in dictionary in-memory
     this.SESSIONS[session.sessionId] = session;
 
+    // Persist the fetcher descriptor so the set of running fetchers is always
+    // reflected in the state store.
+    await this.fetcherStateStore.add({
+      sessionId: session.sessionId,
+      name,
+      url,
+      output: destPluginName,
+      payload,
+      concurrency,
+      windowSize
+    });
+
     this.logger.info(`New Fetcher Session Created, id:[${session.sessionId}]`);
     return session.sessionId;
   }
@@ -124,19 +138,24 @@ export class HLSPullPush {
       `Deleting Fetcher Session [ ${fetcherId} ] from Session Storage`
     );
     delete this.SESSIONS[fetcherId];
+
+    // Remove the persisted descriptor now that the session is deleted.
+    await this.fetcherStateStore.remove(fetcherId);
   }
 
   isValidFetcher(fetcherId: string): boolean {
     return this.SESSIONS[fetcherId] ? true : false;
   }
 
-  getActiveFetchers() {
+  async getActiveFetchers() {
     // Remove any inactive sessions
-    Object.keys(this.SESSIONS).map((sessionId) => {
+    for (const sessionId of Object.keys(this.SESSIONS)) {
       if (this.SESSIONS[sessionId].isActive() === false) {
         delete this.SESSIONS[sessionId];
+        // Keep persisted state from drifting away from live state.
+        await this.fetcherStateStore.remove(sessionId);
       }
-    });
+    }
     return Object.keys(this.SESSIONS).map((sessionId) =>
       this.SESSIONS[sessionId].toJSON()
     );

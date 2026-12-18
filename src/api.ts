@@ -53,6 +53,7 @@ export default function (fastify: FastifyInstance, opts, done) {
           url: url.href,
           destPlugin: outputDest,
           destPluginName: requestBody.output,
+          payload: requestBody.payload,
           concurrency: requestBody['concurrency']
             ? requestBody['concurrency']
             : null,
@@ -79,7 +80,7 @@ export default function (fastify: FastifyInstance, opts, done) {
     async (request, reply) => {
       logger.verbose(`${request.ip}: GET /fetcher`);
       try {
-        const activeFetchersList = instance.getActiveFetchers();
+        const activeFetchersList = await instance.getActiveFetchers();
         reply.code(200).send(activeFetchersList);
       } catch (err) {
         logger.error(err);
