@@ -54,16 +54,17 @@ pullPushService.listen(process.env.PORT || 8080);
 
 if (process.env.NODE_ENV === 'demo') {
   // In demo mode we want to automatically start a fetcher
+  const payload = {
+    ingestUrls: [
+      {
+        url: process.env.DEMO_CHANNEL,
+        username: process.env.DEMO_USERNAME,
+        password: process.env.DEMO_PASSWORD
+      }
+    ]
+  };
   const outputDest = outputPlugin.createOutputDestination(
-    {
-      ingestUrls: [
-        {
-          url: process.env.DEMO_CHANNEL,
-          username: process.env.DEMO_USERNAME,
-          password: process.env.DEMO_PASSWORD
-        }
-      ]
-    },
+    payload,
     pullPushService.getLogger()
   );
   const source = new URL(
@@ -74,7 +75,8 @@ if (process.env.NODE_ENV === 'demo') {
       name: 'demo',
       url: source.href,
       destPlugin: outputDest,
-      destPluginName: 'mediapackage'
+      destPluginName: 'mediapackage',
+      payload
     })
     .then((sessionId) => {
       outputDest.attachSessionId(sessionId);
