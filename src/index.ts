@@ -42,12 +42,12 @@ export type IOutputPluginType = IOutputPlugin<
 export class HLSPullPush {
   private server: FastifyInstance;
   private PLUGINS: { [name: string]: IOutputPluginType };
-  private SESSIONS: { [sessionId: string]: Session };
+  private SESSIONS: Map<string, Session>;
   private logger: ILogger;
   private fetcherStateStore: IFetcherStateStore;
 
   constructor(logger?: ILogger, fetcherStateStore?: IFetcherStateStore) {
-    this.SESSIONS = {}; // in memory store
+    this.SESSIONS = new Map(); // in memory store
     this.PLUGINS = {};
     this.logger = logger || new AbstractLogger();
     // Pluggable persistence for fetcher state. Defaults to an in-memory store
@@ -108,7 +108,7 @@ export class HLSPullPush {
     await session.start();
 
     // Store Hls recorder in dictionary in-memory
-    this.SESSIONS[session.sessionId] = session;
+    this.SESSIONS.set(session.sessionId, session);
 
     // Persist the fetcher descriptor so the set of running fetchers is always
     // reflected in the state store.
@@ -127,7 +127,7 @@ export class HLSPullPush {
   }
 
   async stopFetcher(fetcherId: string) {
-    const session = this.SESSIONS[fetcherId];
+    const session = this.SESSIONS.get(fetcherId);
 
     // Stop recording
     if (session.isActive()) {
@@ -137,27 +137,27 @@ export class HLSPullPush {
     this.logger.info(
       `Deleting Fetcher Session [ ${fetcherId} ] from Session Storage`
     );
-    delete this.SESSIONS[fetcherId];
+    this.SESSIONS.delete(fetcherId);
 
     // Remove the persisted descriptor now that the session is deleted.
     await this.fetcherStateStore.remove(fetcherId);
   }
 
   isValidFetcher(fetcherId: string): boolean {
-    return this.SESSIONS[fetcherId] ? true : false;
+    return this.SESSIONS.has(fetcherId);
   }
 
   async getActiveFetchers() {
     // Remove any inactive sessions
-    for (const sessionId of Object.keys(this.SESSIONS)) {
-      if (this.SESSIONS[sessionId].isActive() === false) {
-        delete this.SESSIONS[sessionId];
+    for (const [sessionId, session] of this.SESSIONS) {
+      if (session.isActive() === false) {
+        this.SESSIONS.delete(sessionId);
         // Keep persisted state from drifting away from live state.
         await this.fetcherStateStore.remove(sessionId);
       }
     }
-    return Object.keys(this.SESSIONS).map((sessionId) =>
-      this.SESSIONS[sessionId].toJSON()
+    return Array.from(this.SESSIONS.values()).map((session) =>
+      session.toJSON()
     );
   }
 
