@@ -15,6 +15,20 @@ export { MediaPackageOutput } from './output_plugins/mediapackage';
 export { MediaStoreOutput } from './output_plugins/mediastore';
 export { S3BucketOutput } from './output_plugins/s3bucket';
 export { VoidOutput } from './output_plugins/void';
+export {
+  TsToCmafRepackager,
+  repackageTsToCmaf,
+  readBaseMediaDecodeTime,
+  CmafRepackageError
+} from './util/cmafRepackager';
+export {
+  CmafTrackType,
+  ICmafInitSegment,
+  ICmafMediaFragment,
+  ICmafRepackageResult,
+  ICmafRepackagerOptions,
+  IRepackageSegmentOptions
+} from './util/cmafRepackager';
 
 import api from './api';
 import { IMediaStoreOutputOptions } from './output_plugins/mediastore';
