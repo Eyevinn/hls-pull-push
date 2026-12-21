@@ -3,6 +3,7 @@ export {
   MediaPackageOutput,
   MediaStoreOutput,
   S3BucketOutput,
+  FileSystemOutput,
   VoidOutput,
   ILogger
 } from './src/index';

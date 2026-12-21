@@ -14,12 +14,14 @@ export {
 export { MediaPackageOutput } from './output_plugins/mediapackage';
 export { MediaStoreOutput } from './output_plugins/mediastore';
 export { S3BucketOutput } from './output_plugins/s3bucket';
+export { FileSystemOutput } from './output_plugins/filesystem';
 export { VoidOutput } from './output_plugins/void';
 
 import api from './api';
 import { IMediaStoreOutputOptions } from './output_plugins/mediastore';
 import { IMediaPackageOutputOptions } from './output_plugins/mediapackage';
 import { IS3BucketOutputOptions } from './output_plugins/s3bucket';
+import { IFileSystemOutputOptions } from './output_plugins/filesystem';
 import { IVoidOutputOptions } from './output_plugins/void';
 
 import fastifySwagger from 'fastify-swagger';
@@ -36,6 +38,7 @@ export type IOutputPluginType = IOutputPlugin<
   | IMediaStoreOutputOptions
   | IMediaPackageOutputOptions
   | IS3BucketOutputOptions
+  | IFileSystemOutputOptions
   | IVoidOutputOptions
 >;
 

@@ -12,12 +12,14 @@ npm install --save @eyevinn/hls-pull-push
 import {
   HLSPullPush,
   MediaPackageOutput,
-  S3BucketOutput
+  S3BucketOutput,
+  FileSystemOutput
 } from '@eyevinn/hls-pull-push';
 
 const pullPushService = new HLSPullPush();
 pullPushService.registerPlugin('mediapackage', new MediaPackageOutput());
 pullPushService.registerPlugin('s3', new S3BucketOutput());
+pullPushService.registerPlugin('filesystem', new FileSystemOutput());
 pullPushService.listen(process.env.PORT || 8080);
 ```
 
@@ -88,6 +90,25 @@ Example AWS MediaStore:
   }
 }
 ```
+
+Example Filesystem:
+
+```
+{
+  "name": "eyevinn-fs",
+  "url": "https://demo.vc.eyevinn.technology/channels/eyevinn/master.m3u8",
+  "output": "filesystem",
+  "payload": {
+    "outputDir": "/tmp/hls-output",
+    "subDir": "eyevinn"
+  }
+}
+```
+
+The filesystem plugin writes the pulled manifests and media segments to
+`outputDir` (optionally under `subDir`). Directories are created as needed.
+File names resolved from the source manifest are kept inside the configured
+output directory; any name that would escape it (e.g. via `..`) is rejected.
 
 > Note: To use the S3 and MediaStore plugin you need to set your [AWS environment variables](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-envvars.html) including `AWS_REGION`
 
