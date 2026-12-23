@@ -29,13 +29,20 @@ import { Sha256 } from '@aws-crypto/sha256-js';
 import fetch from 'node-fetch';
 import { AbortController } from 'abort-controller';
 import { ILogger } from '../logger';
+import muxjs from 'mux.js';
 import {
-  CmafTrackType,
+  ICmafMediaFragment,
   ICmafRepackageResult,
   TsToCmafRepackager
 } from '../util/cmafRepackager';
 
 const DEFAULT_FAIL_TIMEOUT = 5 * 1000;
+// The CMAF video timeline mux.js produces is on the 90kHz clock, and the
+// per-segment `baseMediaDecodeTime` is expressed in that same unit.
+const VIDEO_TIMESCALE = 90000;
+// Source container extensions this plugin repackages to CMAF. Everything else
+// (already-fragmented audio, WebVTT subtitles, ...) is passed through verbatim.
+const TS_EXTENSIONS = new Set(['ts', 'mpegts', 'm2ts']);
 const MAX_RETRIES = 3;
 const RETRY_DELAY = 1 * 1000;
 // SigV4 signing name of the newer channel generation's ingest API. This is an
@@ -90,7 +97,7 @@ export type FetchLike = (
   init: {
     method: string;
     headers?: Record<string, string>;
-    body?: Uint8Array | Buffer;
+    body?: Uint8Array | Buffer | string;
     signal?: unknown;
   }
 ) => Promise<IFetchResponse>;
@@ -119,6 +126,139 @@ const contentTypeFor = (fileName: string): string => {
 const stripExtension = (fileName: string): string =>
   fileName.replace(/\.[^./]+$/, '');
 
+const extensionOf = (fileName: string): string => {
+  const match = fileName.match(/\.([^./]+)$/);
+  return match ? match[1].toLowerCase() : '';
+};
+
+// A media playlist (and the segment pipeline) names segments
+// `<rendition>_<index>.<ext>`, e.g. `channel_1000_7.ts`. The rendition key is
+// everything up to the trailing `_<index>`, so every segment of one rendition
+// repackages against the same init / CMAF timeline. Falls back to the
+// extension-stripped name when there is no `_<index>` suffix.
+const renditionKeyOf = (fileName: string): string => {
+  const match = fileName.match(/^(.*)_\d+\.[^./]+$/);
+  return match ? match[1] : stripExtension(fileName);
+};
+
+// The CMAF init object is uploaded once per rendition and referenced from the
+// rewritten playlist via `#EXT-X-MAP`, so both sides must derive the same name.
+const initNameFor = (renditionKey: string): string => `${renditionKey}.mp4`;
+
+type TrackKind = 'video' | 'audio' | 'other';
+interface ITrackMeta {
+  kind: TrackKind;
+  timescale: number;
+}
+
+// Minimal shape of the (untyped) box tree `mux.js`'s inspector returns; only
+// the fields this plugin reads are declared.
+interface IMp4Box {
+  type: string;
+  boxes?: IMp4Box[];
+  handlerType?: string;
+  timescale?: number;
+  trackId?: number;
+  samples?: { duration?: number }[];
+}
+
+const inspectBoxes = (data: Uint8Array): IMp4Box[] =>
+  muxjs.mp4.tools.inspect(Uint8Array.prototype.slice.call(data)) as IMp4Box[];
+
+// Read each track's kind + timescale out of a CMAF init segment (moov) so the
+// media timeline can be advanced in the correct units per track.
+const parseInitTracks = (init: Uint8Array): Map<number, ITrackMeta> => {
+  const tracks = new Map<number, ITrackMeta>();
+  const moov = inspectBoxes(init).find((b) => b.type === 'moov');
+  if (!moov || !moov.boxes) {
+    return tracks;
+  }
+  for (const trak of moov.boxes.filter((b) => b.type === 'trak')) {
+    const tkhd = (trak.boxes || []).find((b) => b.type === 'tkhd');
+    const mdia = (trak.boxes || []).find((b) => b.type === 'mdia');
+    if (!tkhd || !mdia || !mdia.boxes) {
+      continue;
+    }
+    const mdhd = mdia.boxes.find((b) => b.type === 'mdhd');
+    const hdlr = mdia.boxes.find((b) => b.type === 'hdlr');
+    const kind: TrackKind =
+      hdlr && hdlr.handlerType === 'vide'
+        ? 'video'
+        : hdlr && hdlr.handlerType === 'soun'
+        ? 'audio'
+        : 'other';
+    tracks.set(tkhd.trackId, {
+      kind,
+      timescale: (mdhd && mdhd.timescale) || VIDEO_TIMESCALE
+    });
+  }
+  return tracks;
+};
+
+// Sum the sample durations of every `trun` per track id across a CMAF fragment
+// (a combined fragment carries a `moof` per track).
+const sumFragmentTrackDurations = (
+  fragment: Uint8Array
+): Map<number, number> => {
+  const durations = new Map<number, number>();
+  for (const moof of inspectBoxes(fragment).filter((b) => b.type === 'moof')) {
+    for (const traf of (moof.boxes || []).filter((b) => b.type === 'traf')) {
+      const tfhd = (traf.boxes || []).find((b) => b.type === 'tfhd');
+      const trun = (traf.boxes || []).find((b) => b.type === 'trun');
+      if (!tfhd) {
+        continue;
+      }
+      const sum =
+        trun && trun.samples
+          ? trun.samples.reduce((acc, s) => acc + (s.duration || 0), 0)
+          : 0;
+      durations.set(tfhd.trackId, (durations.get(tfhd.trackId) || 0) + sum);
+    }
+  }
+  return durations;
+};
+
+// The amount (in the 90kHz video clock) to advance the next fragment's
+// `baseMediaDecodeTime` by, so the per-rendition CMAF timeline stays continuous.
+// The video track's durations are already on the 90kHz clock; an audio-only
+// rendition is converted from its own timescale.
+const segmentDuration90k = (
+  fragments: ICmafMediaFragment[],
+  trackInfo?: Map<number, ITrackMeta>
+): number => {
+  const durations = new Map<number, number>();
+  for (const fragment of fragments) {
+    for (const [id, sum] of sumFragmentTrackDurations(fragment.data)) {
+      durations.set(id, (durations.get(id) || 0) + sum);
+    }
+  }
+  if (trackInfo) {
+    for (const [id, meta] of trackInfo) {
+      if (meta.kind === 'video' && durations.has(id)) {
+        return durations.get(id) as number;
+      }
+    }
+  }
+  let best = 0;
+  for (const [id, sum] of durations) {
+    const timescale =
+      (trackInfo && trackInfo.get(id)?.timescale) || VIDEO_TIMESCALE;
+    best = Math.max(best, (sum / timescale) * VIDEO_TIMESCALE);
+  }
+  return Math.round(best);
+};
+
+// Per-rendition CMAF state: its own repackager (so each rendition emits its own
+// init with its own codec config), a continuous media timeline, and a cache of
+// the init object so a failed init upload can be retried on a later segment.
+interface IRenditionState {
+  repackager: TsToCmafRepackager;
+  nextBaseMediaDecodeTime: number;
+  trackInfo?: Map<number, ITrackMeta>;
+  pendingInits: Map<string, Buffer>;
+  confirmedInits: Set<string>;
+}
+
 export class MediaPackageV2Output
   implements IOutputPlugin<IMediaPackageV2OutputOptions>
 {
@@ -134,12 +274,26 @@ export class MediaPackageV2Output
       throw new Error("Payload Missing 'region' parameter");
     }
     opts.ingestUrls.forEach((ingestUrl) => {
+      let parsed: URL;
       try {
-        // eslint-disable-next-line no-new
-        new URL(ingestUrl.url);
+        parsed = new URL(ingestUrl.url);
       } catch (err) {
         throw new Error(
           "Payload parameter 'ingestUrls' contains an Invalid URL"
+        );
+      }
+      // Signed ingest is only meaningful over TLS; reject http:, file:, etc.
+      if (parsed.protocol !== 'https:') {
+        throw new Error(
+          "Payload parameter 'ingestUrls' must use the https scheme"
+        );
+      }
+      // A query/fragment on the ingest URL cannot be carried through the
+      // per-object path joining below, and would otherwise be sent on the wire
+      // but left out of the SigV4 canonical request, breaking the signature.
+      if (parsed.search || parsed.hash) {
+        throw new Error(
+          "Payload parameter 'ingestUrls' must not contain a query string or fragment"
         );
       }
     });
@@ -195,7 +349,8 @@ export class MediaPackageV2OutputDestination implements IOutputPluginDest {
   private logger: ILogger;
   private signer: IRequestSigner;
   private fetch: FetchLike;
-  private repackager: TsToCmafRepackager;
+  private createRepackager: () => TsToCmafRepackager;
+  private renditionStates = new Map<string, IRenditionState>();
   private sessionId?: string;
 
   constructor(
@@ -224,18 +379,46 @@ export class MediaPackageV2OutputDestination implements IOutputPluginDest {
     });
 
     this.fetch = deps.fetch ?? (fetch as unknown as FetchLike);
-    this.repackager = deps.createRepackager
-      ? deps.createRepackager()
-      : new TsToCmafRepackager();
+    // One repackager is created PER RENDITION (keyed by the segment file name),
+    // not shared, so each rendition emits its own init with its own codec
+    // config and keeps its own CMAF timeline. Default to a combined (muxed)
+    // CMAF track so one source segment maps to exactly one `.m4s` object, which
+    // the single per-rendition media playlist can reference 1:1.
+    this.createRepackager =
+      deps.createRepackager ?? (() => new TsToCmafRepackager({ remux: true }));
   }
 
   attachSessionId(id: string) {
     this.sessionId = id;
   }
 
+  private _getRenditionState(renditionKey: string): IRenditionState {
+    let state = this.renditionStates.get(renditionKey);
+    if (!state) {
+      state = {
+        repackager: this.createRepackager(),
+        nextBaseMediaDecodeTime: 0,
+        pendingInits: new Map<string, Buffer>(),
+        confirmedInits: new Set<string>()
+      };
+      this.renditionStates.set(renditionKey, state);
+    }
+    return state;
+  }
+
   async uploadMediaPlaylist(opts: ILocalFileUpload): Promise<boolean> {
     try {
-      const result = await this._uploadToAll(opts.fileName, opts.fileData);
+      // Segments the session names `<rendition>_<index>.ts` are repackaged and
+      // uploaded as CMAF `.m4s` + a per-rendition `.mp4` init, so the playlist
+      // that references them is rewritten to agree (point at the `.m4s` objects
+      // and declare the init via `#EXT-X-MAP`). Non-TS playlists (raw audio,
+      // subtitles) and the multivariant playlist carry no `.ts` references and
+      // pass through untouched.
+      const fileData =
+        typeof opts.fileData === 'string'
+          ? this._rewritePlaylist(opts.fileData)
+          : opts.fileData;
+      const result = await this._uploadToAll(opts.fileName, fileData);
       if (!result) {
         this.logger.error(
           `(${this.sessionId}) [!]: Manifest (${opts.fileName}) Failed to upload!`
@@ -248,25 +431,75 @@ export class MediaPackageV2OutputDestination implements IOutputPluginDest {
     }
   }
 
+  // Rewrite a media playlist so its segment references and init reference match
+  // the CMAF objects this plugin actually uploads: `<rendition>_<i>.ts` becomes
+  // `<rendition>_<i>.m4s`, and a single `#EXT-X-MAP` for the rendition's init is
+  // inserted before the first segment. A playlist with no `.ts` references
+  // (multivariant, raw-audio, subtitle) is returned unchanged.
+  private _rewritePlaylist(playlist: string): string {
+    const tsRef = /([^\s"',]+?)_(\d+)\.ts\b/g;
+    let renditionKey: string | undefined;
+    const rewritten = playlist.replace(tsRef, (_match, prefix, index) => {
+      if (renditionKey === undefined) {
+        renditionKey = prefix;
+      }
+      return `${prefix}_${index}.m4s`;
+    });
+    if (renditionKey === undefined) {
+      return playlist;
+    }
+    if (/#EXT-X-MAP:/.test(rewritten)) {
+      return rewritten;
+    }
+    const mapTag = `#EXT-X-MAP:URI="${initNameFor(renditionKey)}"`;
+    const lines = rewritten.split('\n');
+    const firstSegmentTag = lines.findIndex((line) =>
+      line.startsWith('#EXTINF')
+    );
+    if (firstSegmentTag === -1) {
+      return rewritten;
+    }
+    lines.splice(firstSegmentTag, 0, mapTag);
+    return lines.join('\n');
+  }
+
   async uploadMediaSegment(opts: IRemoteFileUpload): Promise<boolean> {
     try {
       if (!opts.uri) {
         throw new Error('plugin only supports fetching remote files');
       }
       const segURI = opts.uri;
+      const sourceSegment = await this._fetchSource(segURI, this.failTimeoutMs);
+      if (!sourceSegment) {
+        return false;
+      }
+
+      // Only MPEG-TS is repackaged to CMAF. Already-fragmented audio, WebVTT
+      // subtitles, etc. are passed through verbatim under their original name,
+      // so the repackager's "no elementary streams" error on e.g. `.vtt` never
+      // turns a good segment into a failed upload (which the session would then
+      // react to by dropping segments).
+      if (!TS_EXTENSIONS.has(extensionOf(opts.fileName))) {
+        this.logger.verbose(
+          `(${this.sessionId}) Going to Fetch->${segURI} and pass through (no CMAF repackage) as->${opts.fileName}`
+        );
+        return await this._uploadToAll(opts.fileName, sourceSegment);
+      }
+
       this.logger.verbose(
         `(${this.sessionId}) Going to Fetch->${segURI}, repackage to CMAF and Upload as->${opts.fileName}`
       );
-      const tsSegment = await this._fetchSource(segURI, this.failTimeoutMs);
-      if (!tsSegment) {
-        return false;
-      }
-      // Repackage the pulled MPEG-TS into CMAF (init + media fragment per
-      // track). The init segment for a track is only returned the first time
-      // the track is seen, so each init is uploaded exactly once.
+      const renditionKey = renditionKeyOf(opts.fileName);
+      const state = this._getRenditionState(renditionKey);
+
+      // Repackage against this rendition's own init + continuous timeline. The
+      // base decode time advances per segment so each fragment's `tfdt` is
+      // ordered and appendable, rather than every fragment starting at 0.
       let repackaged: ICmafRepackageResult;
       try {
-        repackaged = this.repackager.repackage(tsSegment);
+        repackaged = state.repackager.repackage(sourceSegment, {
+          baseMediaDecodeTime: state.nextBaseMediaDecodeTime
+        });
       } catch (err) {
         this.logger.error(
           `(${this.sessionId}) Failed to repackage '${opts.fileName}' to CMAF: ${err.message}`
@@ -274,16 +507,48 @@ export class MediaPackageV2OutputDestination implements IOutputPluginDest {
         return false;
       }
 
-      const base = stripExtension(opts.fileName);
-      let ok = true;
+      // Cache each init the first (and only) time the repackager emits it, and
+      // learn the track layout so the timeline can be advanced correctly.
       for (const init of repackaged.initSegments) {
-        const name = this._cmafName(base, init.trackType, true);
-        ok = (await this._uploadToAll(name, Buffer.from(init.data))) && ok;
+        state.pendingInits.set(
+          initNameFor(renditionKey),
+          Buffer.from(init.data)
+        );
+        if (!state.trackInfo) {
+          state.trackInfo = parseInitTracks(init.data);
+        }
       }
+
+      let ok = true;
+      // (Re)attempt every init that has not yet been accepted by all endpoints
+      // BEFORE uploading the fragment, so a failed init PUT is retried on a
+      // later segment instead of leaving subsequent fragments without an init.
+      for (const [initName, initData] of state.pendingInits) {
+        if (state.confirmedInits.has(initName)) {
+          continue;
+        }
+        const accepted = await this._uploadToAll(initName, initData);
+        if (accepted) {
+          state.confirmedInits.add(initName);
+        } else {
+          ok = false;
+        }
+      }
+
+      const fragmentName = `${stripExtension(opts.fileName)}.m4s`;
       for (const fragment of repackaged.fragments) {
-        const name = this._cmafName(base, fragment.trackType, false);
-        ok = (await this._uploadToAll(name, Buffer.from(fragment.data))) && ok;
+        ok =
+          (await this._uploadToAll(fragmentName, Buffer.from(fragment.data))) &&
+          ok;
       }
+
+      // Advance the timeline by this segment's media duration regardless of
+      // upload success, so the per-rendition CMAF timeline stays continuous.
+      state.nextBaseMediaDecodeTime += segmentDuration90k(
+        repackaged.fragments,
+        state.trackInfo
+      );
+
       if (!ok) {
         this.logger.error(
           `(${this.sessionId}) Segment: '${opts.fileName}' Upload Failed!`
@@ -296,19 +561,12 @@ export class MediaPackageV2OutputDestination implements IOutputPluginDest {
     }
   }
 
-  private _cmafName(
-    base: string,
-    trackType: CmafTrackType,
-    isInit: boolean
-  ): string {
-    return isInit
-      ? `${base}-${trackType}-init.mp4`
-      : `${base}-${trackType}.m4s`;
-  }
-
   // Upload the same payload to every configured ingest endpoint, signing each
   // request with SigV4. Returns true only when every endpoint accepted it.
-  private async _uploadToAll(fileName: string, body: Buffer): Promise<boolean> {
+  private async _uploadToAll(
+    fileName: string,
+    body: Buffer | string
+  ): Promise<boolean> {
     let ok = true;
     for (let i = 0; i < this.ingestUrls.length; i++) {
       const result = await this._signAndUpload(
@@ -338,7 +596,7 @@ export class MediaPackageV2OutputDestination implements IOutputPluginDest {
   private async _signAndUpload(
     endpoint: string,
     fileName: string,
-    body: Buffer,
+    body: Buffer | string,
     failTimeoutMs: number
   ): Promise<boolean> {
     const target = new URL(
