@@ -12,6 +12,7 @@ export {
   InMemoryFetcherStateStore
 } from './util/fetcherStateStore';
 export { MediaPackageOutput } from './output_plugins/mediapackage';
+export { MediaPackageV2Output } from './output_plugins/mediapackagev2';
 export { MediaStoreOutput } from './output_plugins/mediastore';
 export { S3BucketOutput } from './output_plugins/s3bucket';
 export { FileSystemOutput } from './output_plugins/filesystem';
@@ -34,6 +35,7 @@ export {
 import api from './api';
 import { IMediaStoreOutputOptions } from './output_plugins/mediastore';
 import { IMediaPackageOutputOptions } from './output_plugins/mediapackage';
+import { IMediaPackageV2OutputOptions } from './output_plugins/mediapackagev2';
 import { IS3BucketOutputOptions } from './output_plugins/s3bucket';
 import { IFileSystemOutputOptions } from './output_plugins/filesystem';
 import { IVoidOutputOptions } from './output_plugins/void';
@@ -51,6 +53,7 @@ export interface IDestPayload {
 export type IOutputPluginType = IOutputPlugin<
   | IMediaStoreOutputOptions
   | IMediaPackageOutputOptions
+  | IMediaPackageV2OutputOptions
   | IS3BucketOutputOptions
   | IFileSystemOutputOptions
   | IVoidOutputOptions

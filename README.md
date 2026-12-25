@@ -12,12 +12,14 @@ npm install --save @eyevinn/hls-pull-push
 import {
   HLSPullPush,
   MediaPackageOutput,
+  MediaPackageV2Output,
   S3BucketOutput,
   FileSystemOutput
 } from '@eyevinn/hls-pull-push';
 
 const pullPushService = new HLSPullPush();
 pullPushService.registerPlugin('mediapackage', new MediaPackageOutput());
+pullPushService.registerPlugin('mediapackagev2', new MediaPackageV2Output());
 pullPushService.registerPlugin('s3', new S3BucketOutput());
 pullPushService.registerPlugin('filesystem', new FileSystemOutput());
 pullPushService.listen(process.env.PORT || 8080);
@@ -61,6 +63,30 @@ Example MediaPackage:
   }
 }
 ```
+
+Example newer MediaPackage channel generation (CMAF / SigV4):
+
+```
+{
+  "name": "eyevinn-mp2",
+  "url": "https://demo.vc.eyevinn.technology/channels/eyevinn/master.m3u8",
+  "output": "mediapackagev2",
+  "payload": {
+    "ingestUrls": [ {
+      "url": "https://abc123.ingest.eu-north-1.amazonaws.com/in/v1/8bca7c5e42d94296896a317c72714086/1/8bca7c5e42d94296896a317c72714abc/channel"
+    } ],
+    "region": "eu-north-1"
+  }
+}
+```
+
+The `mediapackagev2` plugin targets the newer channel generation, which expects
+CMAF (fragmented-MP4) ingest: pulled MPEG-TS segments are repackaged to CMAF and
+each ingest request is AWS Signature Version 4 (SigV4) signed. Credentials are
+sourced from the standard AWS credential provider chain (the `AWS_*` environment
+variables, profiles or instance roles) and the signature is scoped to the
+`region` given in the payload. An optional `serviceName` overrides the SigV4
+signing-service name and `timeoutMs` the per-request timeout.
 
 Example S3:
 
@@ -112,6 +138,8 @@ output directory; any name that would escape it (e.g. via `..`) is rejected.
 
 > Note: To use the S3 and MediaStore plugin you need to set your [AWS environment variables](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-envvars.html) including `AWS_REGION`
 
+> Note: The `mediapackagev2` plugin also needs AWS credentials set via the standard [AWS environment variables](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-envvars.html) (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, plus `AWS_SESSION_TOKEN` when using temporary credentials). The signing region is taken from the `region` field of the payload rather than `AWS_REGION`.
+
 ## Environment Variables
 
 - `DEFAULT_LIVE_WINDOW_SIZE`: The size of desired default window size (in seconds) for output stream when input is a live playlist type. Default 120
@@ -121,6 +149,7 @@ output directory; any name that would escape it (e.g. via `..`) is rejected.
 
 - nodejs >= 12.0.0
 - In case of using the `MediaPackageOutput` plugin, you need to have an aws mediapackage channel set up expecting HLS as input.
+- In case of using the `MediaPackageV2Output` plugin, you need to have a newer-generation channel set up expecting CMAF (fragmented-MP4) ingest, and AWS credentials available via the standard `AWS_*` environment variables together with the signing `region` supplied in the payload.
 
 ## Debugging
 

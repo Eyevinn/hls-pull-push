@@ -1,6 +1,7 @@
 export {
   HLSPullPush,
   MediaPackageOutput,
+  MediaPackageV2Output,
   MediaStoreOutput,
   S3BucketOutput,
   FileSystemOutput,
