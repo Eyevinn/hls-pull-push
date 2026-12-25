@@ -1,6 +1,7 @@
 import {
   HLSPullPush,
   MediaPackageOutput,
+  MediaPackageV2Output,
   S3BucketOutput,
   VoidOutput
 } from './index';
@@ -48,6 +49,7 @@ class MyLogger implements ILogger {
 const pullPushService = new HLSPullPush(new MyLogger(process.env.NODE_ENV));
 const outputPlugin = new MediaPackageOutput();
 pullPushService.registerPlugin('mediapackage', outputPlugin);
+pullPushService.registerPlugin('mediapackagev2', new MediaPackageV2Output());
 
 pullPushService.getLogger().info('Running');
 pullPushService.listen(process.env.PORT || 8080);
